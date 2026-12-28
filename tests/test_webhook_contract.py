@@ -1,0 +1,118 @@
+"""Loopback HTTP contract consumed by n8n; no n8n runtime or external calls.
+
+AI-assisted regression coverage. Run using the standard Python unittest suite.
+All payloads, accounts, credentials and database state are disposable test data.
+"""
+import http.client
+import json
+import secrets
+import tempfile
+import threading
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+from src import growth_engine as g
+
+
+class TestWebhookContract(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "contract.db"
+        self.token = secrets.token_urlsafe(24)
+        self.server = g.serve(self.db, 0, self.token)
+        self.addCleanup(self.server.server_close)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self.stop_server)
+        self.rows = g.source_accounts()
+        self.payload = {"event_id": "contract-001", "account": self.rows[0]}
+
+    def stop_server(self):
+        self.server.shutdown()
+        self.thread.join(timeout=5)
+
+    def call(self, body, *, path="/webhook/accounts", method="POST",
+             content_type="application/json", authenticated=True):
+        headers = {"Content-Type": content_type}
+        if authenticated:
+            headers["Authorization"] = "Bearer " + self.token
+        with closing(http.client.HTTPConnection(
+                "127.0.0.1", self.server.server_port, timeout=5)) as client:
+            client.request(method, path, body=body, headers=headers)
+            response = client.getresponse()
+            self.assertEqual(response.getheader("Content-Type"), "application/json")
+            data = json.loads(response.read())
+            self.assertIsInstance(data, dict)
+            return response.status, data
+
+    def state(self):
+        # Include the event ledger and audit table, not just account counts.
+        with closing(g.connect(self.db)) as conn:
+            return {
+                name: [tuple(row) for row in conn.execute(
+                    "SELECT * FROM " + name + " ORDER BY rowid")]
+                for name in ("accounts", "events", "drafts", "audit")
+            }
+
+    def assert_rejected_without_write(self, expected, body, **kwargs):
+        initial = self.state()
+        status, response = self.call(body, **kwargs)
+        self.assertEqual(status, expected)
+        self.assertIsInstance(response.get("error"), str)
+        self.assertTrue(response["error"])
+        self.assertEqual(self.state(), initial)
+
+    def test_http_envelope_errors_have_no_side_effects(self):
+        valid = json.dumps(self.payload)
+        for label, status, body, kwargs in [
+            ("missing authentication", 401, valid, {"authenticated": False}),
+            ("unknown route", 404, valid, {"path": "/missing"}),
+            ("wrong method", 404, None, {"method": "GET"}),
+            ("unsupported media type", 415, valid, {"content_type": "text/plain"}),
+            ("empty body", 413, b"", {}),
+            ("oversized body", 413, b" " * 32769, {}),
+        ]:
+            with self.subTest(case=label):
+                self.assert_rejected_without_write(status, body, **kwargs)
+
+    def test_malformed_payload_can_be_corrected_and_retried(self):
+        malformed = [
+            ("malformed JSON", b"{"),
+            ("non-object envelope", b"[]"),
+            ("missing account", json.dumps({"event_id": "contract-001"})),
+            ("invalid event ID", json.dumps({**self.payload, "event_id": "bad id"})),
+            ("unknown signal format", json.dumps({
+                **self.payload, "account": {**self.rows[0], "signals": {}}
+            })),
+        ]
+        for label, body in malformed:
+            with self.subTest(case=label):
+                self.assert_rejected_without_write(400, body)
+
+        status, response = self.call(json.dumps(self.payload))
+        self.assertEqual((status, response["result"]), (201, "created"))
+        self.assertEqual(response["score"], [100, 100])
+        self.assertEqual(len(self.state()["events"]), 1)
+
+    def test_conflict_and_replay_preserve_committed_state(self):
+        valid = json.dumps(self.payload)
+        status, response = self.call(valid)
+        self.assertEqual((status, response["result"]), (201, "created"))
+        committed = self.state()
+
+        conflict = json.dumps({**self.payload, "account": self.rows[1]})
+        self.assert_rejected_without_write(400, conflict)
+
+        status, response = self.call(valid)
+        self.assertEqual((status, response["result"]), (200, "replay"))
+        self.assertEqual(self.state(), committed)
+        self.assertEqual(len(committed["accounts"]), 1)
+        self.assertEqual(len(committed["events"]), 1)
+        self.assertEqual(len(committed["audit"]), 1)
+        self.assertEqual(committed["drafts"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
