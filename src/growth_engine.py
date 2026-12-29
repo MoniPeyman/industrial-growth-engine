@@ -204,6 +204,11 @@ def serve(path,port,token):
                 if not 0<n<=32768:return self.respond(413,{'error':'invalid body length'})
                 p=json.loads(self.rfile.read(n)); result=ingest(path,p['event_id'],p['account']); return self.respond(201 if result['result']=='created' else 200,result)
             except (ValueError,TypeError,KeyError) as e:return self.respond(400,{'error':str(e)})
+            except sqlite3.Error:
+                # A database failure is not a malformed request. Keep the
+                # HTTP response JSON so the n8n status/body mapping can handle
+                # it, without exposing SQL, file paths or exception details.
+                return self.respond(500,{'error':'database operation failed'})
         def do_GET(self): self.handle_request('GET')
         def do_POST(self): self.handle_request('POST')
     return ThreadingHTTPServer(('127.0.0.1',port),Handler)

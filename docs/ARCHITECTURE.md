@@ -32,8 +32,16 @@ The Python service and the published browser demo are separate execution surface
 | State and idempotency | `ingest()`: SHA-256 event digest, replay check before research and again inside transaction; domain-keyed upsert | [Core engine](../src/growth_engine.py) |
 | Research | Offline template by default; optional validated Claude JSON response | [Prompt contract](PROMPTS.md) |
 | Human gate | Tier A only; pending review → approved/rejected → simulated reply or suppression. Account updates invalidate unsent drafts, preserve suppression and simulated replies | [Regression suite](../tests/test_growth_engine.py) |
-| HTTP intake | Loopback only; bearer authentication, JSON and body-size checks; 201 created, 200 updated/replayed, 400 invalid/conflict | [n8n template](../integrations/n8n/n8n_intake.json) |
+| HTTP intake | Loopback only; bearer authentication, JSON and body-size checks; 201 created, 200 updated/replayed, 400 invalid/conflict, 500 database failure (generic JSON error) | [n8n template](../integrations/n8n/n8n_intake.json) |
 | Reporting | `snapshot()`, `export_report()` → metrics, CRM preview, draft CSV and HTML | [Benchmark](../reports/benchmark/benchmark.json) |
+
+The Python HTTP boundary distinguishes database failures (500 JSON, no SQL
+or internal error details) from invalid input (4xx). The loopback regression
+suite injects a SQLite audit-insert failure, checks transaction rollback, and
+re-submits the same fictional event after the failure is removed. This is a
+backend contract test, not a native n8n execution or an automatic retry policy.
+The existing n8n template is configured to forward HTTP statuses and JSON
+bodies; transport failures are a separate case.
 
 ## Evidence model
 
