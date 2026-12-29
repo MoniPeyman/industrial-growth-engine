@@ -114,5 +114,39 @@ class TestWebhookContract(unittest.TestCase):
         self.assertEqual(committed["drafts"], [])
 
 
+    def test_database_failure_returns_json_500_and_rolls_back(self):
+        # Induce a genuine SQLite failure after account/event insertion but
+        # before the transaction commits. No mock HTTP server is involved.
+        status, _ = self.call(json.dumps(self.payload))
+        self.assertEqual(status, 201)
+        committed = self.state()
+        next_payload = json.dumps({
+            "event_id": "contract-002", "account": self.rows[1],
+        })
+        with closing(g.connect(self.db)) as conn, conn:
+            conn.execute("""
+                CREATE TRIGGER synthetic_audit_failure BEFORE INSERT ON audit
+                BEGIN SELECT RAISE(ABORT, 'synthetic internal SQL detail'); END
+            """)
+
+        status, response = self.call(next_payload)
+        self.assertEqual(status, 500)
+        self.assertEqual(response, {"error": "database operation failed"})
+        self.assertEqual(self.state(), committed)
+
+        # Remove the injected fault and submit the SAME event again.
+        with closing(g.connect(self.db)) as conn, conn:
+            conn.execute("DROP TRIGGER synthetic_audit_failure")
+        status, response = self.call(next_payload)
+        self.assertEqual((status, response["result"]), (201, "created"))
+        recovered = self.state()
+        self.assertEqual(len(recovered["accounts"]), 2)
+        self.assertEqual(len(recovered["events"]), 2)
+        self.assertEqual(len(recovered["audit"]), 2)
+        status, response = self.call(next_payload)
+        self.assertEqual((status, response["result"]), (200, "replay"))
+        self.assertEqual(self.state(), recovered)
+
+
 if __name__ == "__main__":
     unittest.main()
