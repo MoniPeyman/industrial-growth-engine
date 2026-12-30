@@ -43,6 +43,28 @@ backend contract test, not a native n8n execution or an automatic retry policy.
 The existing n8n template is configured to forward HTTP statuses and JSON
 bodies; transport failures are a separate case.
 
+### Timeout and retry policy (manual recovery)
+
+A client timeout is ambiguous: the backend may already have committed an
+event even if the client did not receive its HTTP response. Retain the
+original `event_id` and payload until the outcome is known. After the service
+recovers, make one controlled re-submission of that same event rather than
+creating a new ID. If the result is still ambiguous, stop and investigate. A 201
+means it created the account; a 200 with `result: replay` means the same event
+was already committed. A 200 with `result: updated` means a distinct event
+updated an existing account. Do not retry a 400 conflict with changed data
+under the same ID. Correct 4xx input/authentication errors before retrying;
+investigate a 500 database error before resubmitting. Do not blindly retry
+all server errors, or assume a timeout means no write occurred.
+
+The [loopback test](../tests/test_webhook_contract.py) holds the first HTTP
+response after SQLite commits, observes a real client socket timeout, then
+replays the same event and confirms unchanged account, event, draft and audit
+tables. The delay is test-only fault injection, not production behavior.
+This establishes backend replay safety for this scenario; it does not
+execute n8n or implement automatic retries, backoff, or transport-error
+routing in the workflow.
+
 ## Evidence model
 
 Solution fit (35), B2B model (25), growth need (25), scale (15). A confirmed signal adds its weight to the lower and upper score. Unknown adds to the upper score only; absent adds to neither. Coverage is the sum of known weights. A: lower ≥70 and coverage ≥75; B: upper ≥70, otherwise C. This is a fixed, illustrative prioritization rule, not a probability of purchase.

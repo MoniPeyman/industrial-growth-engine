@@ -11,6 +11,7 @@ import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from src import growth_engine as g
 
@@ -146,6 +147,59 @@ class TestWebhookContract(unittest.TestCase):
         status, response = self.call(next_payload)
         self.assertEqual((status, response["result"]), (200, "replay"))
         self.assertEqual(self.state(), recovered)
+
+
+    def test_timeout_after_commit_can_be_retried_with_same_event(self):
+        # Hold only the first HTTP response, after the real ingest transaction
+        # committed. The client really times out on the loopback socket.
+        response_ready = threading.Event()
+        release_response = threading.Event()
+        response_finished = threading.Event()
+        handler = self.server.RequestHandlerClass
+        respond = handler.respond
+
+        def delayed_created_response(instance, status, data):
+            if status != 201:
+                return respond(instance, status, data)
+            response_ready.set()
+            try:
+                release_response.wait(timeout=10)
+                return respond(instance, status, data)
+            finally:
+                response_finished.set()
+
+        valid = json.dumps(self.payload)
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + self.token,
+        }
+        with patch.object(handler, "respond", delayed_created_response):
+            with closing(http.client.HTTPConnection(
+                    "127.0.0.1", self.server.server_port, timeout=5)) as client:
+                try:
+                    client.request("POST", "/webhook/accounts",
+                                   body=valid, headers=headers)
+                    self.assertTrue(response_ready.wait(timeout=5))
+                    # Synchronize on the committed-but-unacknowledged
+                    # request rather than guessing how long SQLite takes.
+                    client.sock.settimeout(0.1)
+                    with self.assertRaises(TimeoutError):
+                        client.getresponse()
+                finally:
+                    release_response.set()
+                    self.assertTrue(response_finished.wait(timeout=5))
+
+        committed = self.state()
+        self.assertEqual(len(committed["accounts"]), 1)
+        self.assertEqual(len(committed["events"]), 1)
+        self.assertEqual(len(committed["audit"]), 1)
+        self.assertEqual(committed["drafts"], [])
+
+        # A timeout does not prove that the server failed to commit.
+        # Re-submit the identical event, not a new event identifier.
+        status, response = self.call(valid)
+        self.assertEqual((status, response["result"]), (200, "replay"))
+        self.assertEqual(self.state(), committed)
 
 
 if __name__ == "__main__":
