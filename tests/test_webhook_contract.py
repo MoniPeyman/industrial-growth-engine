@@ -9,6 +9,7 @@ import secrets
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -199,6 +200,60 @@ class TestWebhookContract(unittest.TestCase):
         # Re-submit the identical event, not a new event identifier.
         status, response = self.call(valid)
         self.assertEqual((status, response["result"]), (200, "replay"))
+        self.assertEqual(self.state(), committed)
+
+
+    def concurrent_calls(self, payloads):
+        # Force every handler past the initial event lookup before any is
+        # allowed to proceed to the write transaction. No timing guesses or
+        # mock database: only synchronize the real offline research function.
+        barrier = threading.Barrier(len(payloads), timeout=4)
+        research = g.research
+
+        def synchronized_research(*args, **kwargs):
+            barrier.wait()
+            return research(*args, **kwargs)
+
+        with patch.object(g, "research", synchronized_research):
+            with ThreadPoolExecutor(max_workers=len(payloads)) as pool:
+                return list(pool.map(self.call, map(json.dumps, payloads)))
+
+    def test_concurrent_identical_events_commit_once(self):
+        results = self.concurrent_calls([self.payload] * 5)
+        self.assertCountEqual(
+            [(status, response["result"]) for status, response in results],
+            [(201, "created")] + [(200, "replay")] * 4,
+        )
+        self.assertTrue(all(response["domain"] == self.rows[0]["domain"]
+                            for _, response in results))
+        committed = self.state()
+        self.assertEqual(len(committed["accounts"]), 1)
+        self.assertEqual(len(committed["events"]), 1)
+        self.assertEqual(len(committed["audit"]), 1)
+        self.assertEqual(committed["drafts"], [])
+
+    def test_concurrent_conflicting_events_keep_only_winner(self):
+        payloads = [self.payload, {**self.payload, "account": self.rows[1]}]
+        results = self.concurrent_calls(payloads)
+        self.assertCountEqual([status for status, _ in results], [201, 400])
+        winner = next(i for i, (status, _) in enumerate(results) if status == 201)
+        loser = 1 - winner
+        self.assertEqual(results[winner][1]["result"], "created")
+        self.assertEqual(results[loser][1], {"error": "event ID conflict"})
+        account = payloads[winner]["account"]
+        self.assertEqual(results[winner][1]["domain"], account["domain"])
+        stored = g.snapshot(self.db)["accounts"]
+        self.assertEqual([row["domain"] for row in stored], [account["domain"]])
+        self.assertEqual(stored[0]["evidence"], account["evidence"])
+
+        committed = self.state()
+        self.assertEqual(len(committed["accounts"]), 1)
+        self.assertEqual(len(committed["events"]), 1)
+        self.assertEqual(len(committed["audit"]), 1)
+        self.assertEqual(committed["drafts"], [])
+        status, response = self.call(json.dumps(payloads[winner]))
+        self.assertEqual((status, response["result"]), (200, "replay"))
+        self.assert_rejected_without_write(400, json.dumps(payloads[loser]))
         self.assertEqual(self.state(), committed)
 
 
