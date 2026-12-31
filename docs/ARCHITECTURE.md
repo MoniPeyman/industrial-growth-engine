@@ -65,6 +65,24 @@ This establishes backend replay safety for this scenario; it does not
 execute n8n or implement automatic retries, backoff, or transport-error
 routing in the workflow.
 
+### Concurrent duplicate delivery
+
+The [HTTP contract tests](../tests/test_webhook_contract.py) synchronize
+real loopback requests after their initial event lookup and before the
+SQLite write transaction. Five identical concurrent requests must produce
+one 201 creation and four 200 replays. Two different payloads sharing one
+event ID must produce one 201 and one 400 conflict, irrespective of which
+request wins. Both cases must leave exactly one account, event and audit
+entry and no drafts. The winning conflict payload must be replayable; the
+losing payload must still be rejected. This tests the second event check
+inside the write transaction, not just sequential replay.
+
+The write gate protects persisted local state, not exactly-once execution
+of work preceding the transaction: concurrent deliveries can run offline
+research before the second lookup. These tests use no paid research or
+external integrations and do not establish native n8n concurrency behavior
+or production throughput.
+
 ## Evidence model
 
 Solution fit (35), B2B model (25), growth need (25), scale (15). A confirmed signal adds its weight to the lower and upper score. Unknown adds to the upper score only; absent adds to neither. Coverage is the sum of known weights. A: lower ≥70 and coverage ≥75; B: upper ≥70, otherwise C. This is a fixed, illustrative prioritization rule, not a probability of purchase.
