@@ -61,6 +61,38 @@ python -m src.growth_engine demo --db demo.db --out output
 ```
 The database path must not already exist. For webhook tests run `GTM_TOKEN=local-test-secret python -m src.growth_engine serve` and import `integrations/n8n/n8n_intake.json` into an isolated n8n instance, configuring Header Auth credentials. The webhook returns the Python API status and response body. The native n8n runtime test generates temporary credentials, starts both services on loopback, and sends 100 fictional accounts through the published workflow. Run with n8n 2.50.15 installed: `python -m tests.integration.n8n_runtime`. See [runtime evidence](reports/history/N8N_TEST_RESULTS.txt). The instance is shut down after testing.
 
+### n8n local safety preflight
+
+Before importing or running the workflow, check the committed template:
+
+```bash
+python -m unittest tests.test_n8n_template -v
+```
+
+The [static checks](tests/test_n8n_template.py) are also included in Python CI.
+They check that the template is inactive, has only the three expected nodes,
+has no saved credential bindings or retry flags, uses header authentication
+and a loopback-only API target, and retains the JSON body/status forwarding
+expressions. Any deliberate workflow change should include a review of these
+allowlists. This checks configuration, not n8n import compatibility or runtime
+behavior.
+
+For a native test, use an isolated local n8n 2.50.15 installation (the previously
+tested version), not an existing production workspace. Run
+`python -m tests.integration.n8n_runtime` from the repository root with n8n
+and Python on PATH, from a clean test shell without inherited production
+n8n, database or proxy settings. The harness allocates loopback ports, a temporary user
+folder, an ephemeral test header token and SQLite database; it imports and
+publishes only a temporary copy of the workflow and shuts down its test
+processes. Do not copy real credentials, company data or external connectors
+into this setup, or expose the loopback webhook publicly.
+
+The [native run recorded on 2026-12-18](reports/history/N8N_TEST_RESULTS.txt)
+is historical evidence. The new Python HTTP contract tests cover database
+failure, timeout/replay and concurrent delivery locally; those newer scenarios
+have not been re-run through native n8n. The static preflight is not a
+substitute for that integration test.
+
 ## Integration status
 - **Clay:** live 20-company search and custom evidence enrichment, results kept private.
 - **HubSpot:** CSV upsert preview and local CRM state; no write to a real portal; a dedicated test portal is required to exercise the live connector.
