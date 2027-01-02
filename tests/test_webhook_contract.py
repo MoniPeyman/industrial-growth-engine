@@ -257,5 +257,79 @@ class TestWebhookContract(unittest.TestCase):
         self.assertEqual(self.state(), committed)
 
 
+    def test_failed_updates_preserve_review_and_suppression_then_replay(self):
+        # Start with two eligible synthetic accounts. Exercise the real
+        # review and reply functions locally; the webhook performs intake.
+        accounts = [self.rows[0], self.rows[10]]
+        pending_domain, suppressed_domain = [row["domain"] for row in accounts]
+        for i, row in enumerate(accounts):
+            status, response = self.call(json.dumps({
+                "event_id": f"initial-{i}", "account": row,
+            }))
+            self.assertEqual((status, response["result"], response["tier"]),
+                             (201, "created", "A"))
+            g.draft(self.db, row["domain"])
+        self.assertFalse(g.review(self.db, suppressed_domain, "approved")["sent"])
+        reply = g.simulate_reply(self.db, suppressed_domain, "unsubscribe")
+        self.assertFalse(reply["live_reply"])
+
+        original = self.state()
+        draft_snapshot = {d["domain"]: d for d in g.snapshot(self.db)["drafts"]}
+        self.assertEqual(draft_snapshot[pending_domain]["status"], "pending_review")
+        self.assertEqual(draft_snapshot[suppressed_domain]["status"], "suppressed")
+
+        updates = [json.dumps({
+            "event_id": f"update-{i}",
+            "account": {**row, "evidence": "Revised fictional evidence.",
+                        "signals": {**row["signals"], "scale": False}},
+        }) for i, row in enumerate(accounts)]
+        with closing(g.connect(self.db)) as conn, conn:
+            conn.execute("""
+                CREATE TRIGGER synthetic_update_failure BEFORE INSERT ON audit
+                WHEN NEW.action = 'updated'
+                BEGIN SELECT RAISE(ABORT, 'synthetic update fault'); END
+            """)
+
+        # The fault happens after the upsert and potential draft deletion.
+        # Neither the new score nor any other partial write may survive.
+        for body in updates:
+            self.assert_rejected_without_write(500, body)
+            self.assertEqual(self.state(), original)
+        with closing(g.connect(self.db)) as conn, conn:
+            conn.execute("DROP TRIGGER synthetic_update_failure")
+
+        # Retry exactly the same event IDs after recovery.
+        for body in updates:
+            status, response = self.call(body)
+            self.assertEqual((status, response["result"], response["tier"]),
+                             (200, "updated", "A"))
+            self.assertEqual(response["score"], [85, 85])
+        recovered = g.snapshot(self.db)
+        self.assertEqual(len(recovered["accounts"]), 2)
+        self.assertTrue(all(row["evidence"] == "Revised fictional evidence."
+                            for row in recovered["accounts"]))
+        self.assertEqual(recovered["drafts"], [draft_snapshot[suppressed_domain]])
+        self.assertEqual(len(self.state()["events"]), 4)
+        self.assertEqual(len(self.state()["audit"]), len(original["audit"]) + 2)
+
+        # A fresh human-review draft is allowed only for the pending account;
+        # the opted-out account stays suppressed despite its qualifying score.
+        g.draft(self.db, pending_domain)
+        committed = self.state()
+        with self.assertRaises(ValueError):
+            g.draft(self.db, suppressed_domain)
+        self.assertEqual(self.state(), committed)
+        for body in updates:
+            status, response = self.call(body)
+            self.assertEqual((status, response["result"]), (200, "replay"))
+            self.assertEqual(self.state(), committed)
+        metrics = g.snapshot(self.db)["metrics"]
+        self.assertEqual(metrics["draft_statuses"], {
+            "pending_review": 1, "suppressed": 1,
+        })
+        self.assertEqual(metrics["live_emails_sent"], 0)
+        self.assertEqual(metrics["live_crm_writes"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
