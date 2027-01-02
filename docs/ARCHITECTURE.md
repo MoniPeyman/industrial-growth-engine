@@ -83,6 +83,20 @@ research before the second lookup. These tests use no paid research or
 external integrations and do not establish native n8n concurrency behavior
 or production throughput.
 
+### Recovery across intake and human review
+
+A failed update must not erase a pending draft or an opt-out decision.
+The [combined regression](../tests/test_webhook_contract.py) creates two
+eligible fictional accounts, prepares a pending draft for one and simulates
+unsubscribe for the other. It injects a real SQLite audit-insert fault during
+each HTTP update; both 500 responses must leave the entire prior database
+state intact. After removing the fault, the same event IDs update the
+accounts: the obsolete pending draft is invalidated and the suppressed
+record remains unchanged. A new review draft may be created for the first
+account, not the suppressed one. Replaying both updates must preserve this
+new state. This is a local HTTP plus direct review/reply function test, not
+an n8n runtime or external outreach test.
+
 ## Evidence model
 
 Solution fit (35), B2B model (25), growth need (25), scale (15). A confirmed signal adds its weight to the lower and upper score. Unknown adds to the upper score only; absent adds to neither. Coverage is the sum of known weights. A: lower ≥70 and coverage ≥75; B: upper ≥70, otherwise C. This is a fixed, illustrative prioritization rule, not a probability of purchase.
